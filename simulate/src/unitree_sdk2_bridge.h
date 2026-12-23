@@ -15,6 +15,8 @@
 #include <cstring>
 #include <iostream>
 #include <mutex>
+#include <utility>
+#include <vector>
 
 #include "param.h"
 #include "physics_joystick.h"
@@ -198,8 +200,9 @@ class RobotBridge : public UnitreeSDK2BridgeBase
     using WirelessController_t = unitree::robot::go2::publisher::WirelessController;
 
 public:
-    RobotBridge(mjModel* model, mjData* data, std::recursive_mutex* sim_mtx = nullptr)
-    : UnitreeSDK2BridgeBase(model, data, sim_mtx)
+    RobotBridge(mjModel* model, mjData* data, std::recursive_mutex* sim_mtx = nullptr,
+                std::vector<int> motor_ids = {})
+    : UnitreeSDK2BridgeBase(model, data, sim_mtx), motor_ids_(std::move(motor_ids))
     {
         lowcmd = std::make_shared<LowCmd_t>("rt/lowcmd");
         lowstate = std::make_unique<LowState_t>();
@@ -235,7 +238,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(lowcmd->mutex_);
             for (int i = 0; i < num_motor_; ++i) {
-                const auto& m = lowcmd->msg_.motor_cmd()[i];
+                const auto& m = lowcmd->msg_.motor_cmd()[motorId(i)];
                 mj_data_->ctrl[i] =
                     m.tau() +
                     m.kp() * (m.q() - mj_data_->sensordata[i]) +
@@ -246,9 +249,10 @@ public:
         // lowstate
         if (lowstate->trylock()) {
             for (int i = 0; i < num_motor_; ++i) {
-                lowstate->msg_.motor_state()[i].q() = mj_data_->sensordata[i];
-                lowstate->msg_.motor_state()[i].dq() = mj_data_->sensordata[i + num_motor_];
-                lowstate->msg_.motor_state()[i].tau_est() = mj_data_->sensordata[i + 2 * num_motor_];
+                auto& motor = lowstate->msg_.motor_state()[motorId(i)];
+                motor.q() = mj_data_->sensordata[i];
+                motor.dq() = mj_data_->sensordata[i + num_motor_];
+                motor.tau_est() = mj_data_->sensordata[i + 2 * num_motor_];
             }
 
             writeImuState(lowstate->msg_.imu_state(), imu_quat_adr_, imu_gyro_adr_, imu_acc_adr_);
@@ -297,16 +301,49 @@ public:
     std::unique_ptr<LowState_t> lowstate;
 
 private:
+    int motorId(int actuator) const
+    {
+        return motor_ids_.empty() ? actuator : motor_ids_[actuator];
+    }
+
+    const std::vector<int> motor_ids_;
     unitree::common::RecurrentThreadPtr thread_;
 };
 
 using Go2Bridge = RobotBridge<unitree::robot::go2::subscription::LowCmd, unitree::robot::go2::publisher::LowState>;
+using HgBridge = RobotBridge<unitree::robot::g1::subscription::LowCmd, unitree::robot::g1::publisher::LowState>;
 
-class G1Bridge : public RobotBridge<unitree::robot::g1::subscription::LowCmd, unitree::robot::g1::publisher::LowState>
+class R1Bridge : public HgBridge
+{
+public:
+    R1Bridge(mjModel* model, mjData* data, std::recursive_mutex* sim_mtx)
+    : HgBridge(model, data, sim_mtx, dds_motor_ids_)
+    {
+        lowstate->msg_.mode_machine() = 1;
+    }
+
+    static bool supportsModel(const mjModel* model)
+    {
+        return model->nu == dds_motor_ids_.size() &&
+            model->nsensordata >= MOTOR_SENSOR_NUM * model->nu;
+    }
+
+private:
+    // DDS motor IDs in scene_r1.xml actuator order, matching the R1 deploy policy.
+    static inline const std::vector<int> dds_motor_ids_ = {
+        0, 1, 2, 3, 4, 5,
+        6, 7, 8, 9, 10, 11,
+        12, 13,
+        15, 16, 17, 18, 19,
+        22, 23, 24, 25, 26,
+    };
+};
+
+class G1Bridge : public HgBridge
 {
 public:
     G1Bridge(mjModel* model, mjData* data, std::recursive_mutex* sim_mtx = nullptr)
-    : RobotBridge(model, data, sim_mtx)
+    : HgBridge(model, data, sim_mtx)
     {
         if (param::config.robot.find("g1") != std::string::npos) {
             const auto scene = param::config.robot_scene.filename().string();
@@ -328,7 +365,7 @@ public:
     {
         auto sim_lock = lockSim();
 
-        RobotBridge::run();
+        HgBridge::run();
 
         if (secondary_imustate->trylock()) {
             writeImuState(

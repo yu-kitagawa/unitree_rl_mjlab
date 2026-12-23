@@ -353,6 +353,13 @@ namespace
       }
     }
 
+    if (mnew && param::config.robot == "r1" && !R1Bridge::supportsModel(mnew))
+    {
+      mj_deleteModel(mnew);
+      mnew = nullptr;
+      mju::strcpy_arr(loadError, "R1 DDS requires 24 actuators and their motor sensors. Use scene_r1.xml.");
+    }
+
     mju::strcpy_arr(sim.load_error, loadError);
 
     if (!mnew)
@@ -625,7 +632,11 @@ void UnitreeSdk2BridgeThread(mj::Simulate *sim)
   std::unique_ptr<UnitreeSDK2BridgeBase> interface = nullptr;
   {
     const std::unique_lock<std::recursive_mutex> lock(sim->mtx);
-    if (m->nu > NUM_MOTOR_IDL_GO)
+    if (param::config.robot == "r1")
+    {
+      interface = std::make_unique<R1Bridge>(m, d, &sim->mtx);
+    }
+    else if (m->nu > NUM_MOTOR_IDL_GO)
     {
       interface = std::make_unique<G1Bridge>(m, d, &sim->mtx);
     }
